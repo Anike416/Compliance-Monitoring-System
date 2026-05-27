@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""
+Visual guide: WHERE REPORTS ARE GENERATED
+"""
+
+# REPORT GENERATION FLOW:
+# =====================================================
+
+"""
+1. FINDINGS ARE COLLECTED
+   ┌─────────────────────────────────────────────────────────┐
+   │ Transaction Monitor processes transaction               │
+   │   → Calls LLM → Gets violations                        │
+   │   → Creates Finding object                             │
+   │   → publish_finding() on message bus                   │
+   └─────────────────────────────────────────────────────────┘
+                        ↓
+   ┌─────────────────────────────────────────────────────────┐
+   │ Communication Scanner processes communication            │
+   │   → Calls LLM → Gets violations                        │
+   │   → Creates Finding object                             │
+   │   → publish_finding() on message bus                   │
+   └─────────────────────────────────────────────────────────┘
+                        ↓
+   ┌─────────────────────────────────────────────────────────┐
+   │ Regulatory Tracker processes regulatory update           │
+   │   → Calls LLM → Gets impact analysis                   │
+   │   → Creates Finding object                             │
+   │   → publish_finding() on message bus                   │
+   └─────────────────────────────────────────────────────────┘
+
+
+2. REPORT GENERATOR RECEIVES FINDINGS
+   ┌─────────────────────────────────────────────────────────┐
+   │ Report Generator Agent                                  │
+   │                                                         │
+   │ • Subscribes to message bus "finding" type             │
+   │ • Calls: on_finding_received(finding_data)             │
+   │ • Stores in: self.findings_received[finding_id]        │
+   │                                                         │
+   │ findings_received = {                                   │
+   │    "FIND_001": Finding(title="Insider Trading", ...),  │
+   │    "FIND_002": Finding(title="Wash Sale", ...),        │
+   │    "FIND_003": Finding(title="Spoofing", ...),         │
+   │ }                                                       │
+   └─────────────────────────────────────────────────────────┘
+
+
+3. REPORTS ARE GENERATED (Location: src/agents/report_generator.py)
+   ┌─────────────────────────────────────────────────────────┐
+   │ When system.generate_reports() is called:               │
+   │                                                         │
+   │ 1. await report_generator.process()                    │
+   │    └─ Calls: async def generate_daily_report()        │
+   │                                                         │
+   │ 2. Filters findings for time period (last 24 hours)   │
+   │                                                         │
+   │ 3. Creates ComplianceReport object:                    │
+   │    {                                                    │
+   │        report_id: "RPT_001",                           │
+   │        period_start: 2026-05-26,                       │
+   │        period_end: 2026-05-27,                         │
+   │        total_findings: 42,                             │
+   │        critical_findings: 3,                           │
+   │        high_findings: 12,                              │
+   │        frameworks: [SEC, FINRA, FCA, OFAC],           │
+   │        escalations_required: 2,                        │
+   │        agent_summaries: {...},                         │
+   │        recommendations: [...],                         │
+   │        status_summary: {...}                           │
+   │    }                                                    │
+   │                                                         │
+   │ 4. Stores in: self.generated_reports[report_id]       │
+   │                                                         │
+   │ 5. Logs to audit trail via audit_logger               │
+   └─────────────────────────────────────────────────────────┘
+
+
+4. HOW TO ACCESS REPORTS
+   ┌─────────────────────────────────────────────────────────┐
+   │ Option A: Direct Access (In Code)                       │
+   │ ─────────────────────────────────────────────────────   │
+   │ for report_id, report in system.report_generator.generated_reports.items():
+   │     print(f"Report {report_id}:")
+   │     print(f"  Total findings: {report.total_findings}")
+   │     print(f"  Risk distribution:")
+   │     print(f"    - Critical: {report.critical_findings}")
+   │     print(f"    - High: {report.high_findings}")
+   │     print(f"  Escalations required: {report.escalations_required}")
+   │     print(f"  Recommendations: {report.recommendations}")
+   │                                                         │
+   │ Option B: Via Get Status                               │
+   │ ─────────────────────────────────────────────────────   │
+   │ status = await report_generator.get_status()          │
+   │ print(f"Reports generated: {status['reports_generated']}")
+   │                                                         │
+   │ Option C: Via Dashboard                                │
+   │ ─────────────────────────────────────────────────────   │
+   │ dashboard = await report_generator.generate_compliance_dashboard()
+   │ print(json.dumps(dashboard, indent=2))                │
+   └─────────────────────────────────────────────────────────┘
+
+
+5. REPORT STRUCTURE (src/utils/data_models.py - ComplianceReport)
+   ┌─────────────────────────────────────────────────────────┐
+   │ @dataclass                                              │
+   │ class ComplianceReport:                                 │
+   │     report_id: str                                      │
+   │     timestamp: datetime                                 │
+   │     period_start: datetime                              │
+   │     period_end: datetime                                │
+   │     total_findings: int = 0                            │
+   │     critical_findings: int = 0                         │
+   │     high_findings: int = 0                             │
+   │     frameworks: List[ComplianceFramework] = []         │
+   │     escalations_required: int = 0                      │
+   │     agent_summaries: Dict[str, Dict] = {}              │
+   │     recommendations: List[str] = []                    │
+   │     status_summary: Dict[str, Any] = {}                │
+   │                                                         │
+   │ Each report contains complete analysis of findings,    │
+   │ recommendations, and compliance status for the period. │
+   └─────────────────────────────────────────────────────────┘
+
+
+6. STORAGE LOCATION
+   ┌─────────────────────────────────────────────────────────┐
+   │ Memory: system.report_generator.generated_reports{}    │
+   │                                                         │
+   │ Audit Trail: compliance_audit.db (SQLite)             │
+   │   event_type: "report_generated"                       │
+   │   actor: "ReportGenerator"                             │
+   │   entity_id: <report_id>                               │
+   │                                                         │
+   │ Production: Would also write to:                       │
+   │   • S3/Cloud storage                                   │
+   │   • Compliance reporting system                        │
+   │   • Executive dashboard                                │
+   │   • Regulatory submission system                       │
+   └─────────────────────────────────────────────────────────┘
+
+
+7. EXAMPLE: ACCESSING FINDINGS IN REPORTS
+   ┌─────────────────────────────────────────────────────────┐
+   │
+   │ import asyncio
+   │ from dotenv import load_dotenv
+   │ load_dotenv()
+   │ from src.main import initialize_system, shutdown_system
+   │
+   │ async def show_reports():
+   │     system = await initialize_system()
+   │     
+   │     # Generate reports
+   │     await system.generate_reports()
+   │     
+   │     # Access reports
+   │     print("Generated Reports:")
+   │     print("─" * 60)
+   │     for report_id, report in system.report_generator.generated_reports.items():
+   │         print(f"\nReport ID: {report_id}")
+   │         print(f"Period: {report.period_start} → {report.period_end}")
+   │         print(f"Total Findings: {report.total_findings}")
+   │         print(f"  CRITICAL: {report.critical_findings}")
+   │         print(f"  HIGH:     {report.high_findings}")
+   │         print(f"Escalations Required: {report.escalations_required}")
+   │         print(f"\nFrameworks Covered:")
+   │         for framework in report.frameworks:
+   │             print(f"  • {framework.value}")
+   │         print(f"\nAgent Summaries:")
+   │         for agent, summary in report.agent_summaries.items():
+   │             print(f"  {agent}: {summary['total_findings']} findings")
+   │         print(f"\nRecommendations:")
+   │         for i, rec in enumerate(report.recommendations, 1):
+   │             print(f"  {i}. {rec}")
+   │     
+   │     await shutdown_system(system)
+   │
+   │ asyncio.run(show_reports())
+   │
+   └─────────────────────────────────────────────────────────┘
